@@ -218,6 +218,43 @@ function initSimulator() {
   renderSim();
 }
 
+const WORKER_API_BASE = 'https://hydra-bot.a77aslani.workers.dev';
+
+async function loadPublicLiveStats() {
+  try {
+    const res = await fetch(`${WORKER_API_BASE}/api/public/stats`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !data.ok) return;
+
+    const delVal = document.getElementById('liveStatDelivered');
+    const delLbl = document.getElementById('liveStatDeliveredLbl');
+    const rulesVal = document.getElementById('liveStatRules');
+    const rulesLbl = document.getElementById('liveStatRulesLbl');
+    const dedupVal = document.getElementById('liveStatDedup');
+    const dedupLbl = document.getElementById('liveStatDedupLbl');
+
+    if (delVal && data.deliveredTotal > 0) {
+      delVal.textContent = `${Number(data.deliveredTotal).toLocaleString('fa-IR')}+ آگهی ارسالی`;
+      if (delLbl) delLbl.textContent = `دیوار (${Number(data.sources?.divarSent || 0).toLocaleString('fa-IR')}) + شیپور (${Number(data.sources?.sheypoorSent || 0).toLocaleString('fa-IR')})`;
+    }
+    if (rulesVal && data.activeChannels > 0) {
+      rulesVal.textContent = `${Number(data.activeRules || 1).toLocaleString('fa-IR')} فیلتر فعال`;
+      if (rulesLbl) rulesLbl.textContent = `در ${Number(data.activeChannels).toLocaleString('fa-IR')} کانال متصل تلگرام`;
+    }
+    if (dedupVal && data.duplicatesPrevented >= 0) {
+      dedupVal.textContent = `${Number(data.duplicatesPrevented).toLocaleString('fa-IR')} تکرار مسدود`;
+      if (dedupLbl) {
+        dedupLbl.textContent = data.priceDropsCaught > 0
+          ? `${Number(data.priceDropsCaught).toLocaleString('fa-IR')} شکار کاهش قیمت و فیلتر ضداملاک`
+          : 'حذف تکرار ۷۲ ساعته دیوار ↔ شیپور';
+      }
+    }
+  } catch (_) {
+    // Graceful static fallback on network/offline environments
+  }
+}
+
 function initWizard() {
   const overlay = document.getElementById('wizardOverlay');
   if (!overlay) return;
@@ -249,8 +286,24 @@ function initWizard() {
   if (submitBtn) {
     submitBtn.addEventListener('click', () => {
       const ch = (document.getElementById('wizChannel')?.value || '@mychannel').trim();
+      const phone = (document.getElementById('wizPhone')?.value || '').trim();
       const city = document.getElementById('wizCity')?.value || '823';
       const plan = document.getElementById('wizPlan')?.value || 'FREE_TRIAL';
+
+      if (ch || phone) {
+        fetch(`${WORKER_API_BASE}/api/public/leads`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channel_chat_id: ch,
+            contact_phone: phone,
+            city_id: city,
+            plan_id: plan
+          }),
+          keepalive: true
+        }).catch(() => {});
+      }
+
       const url = `https://t.me/${BOT_USERNAME}?start=${encodeURIComponent(`web_${plan}_${city}_${ch.replace(/[^a-zA-Z0-9@_]/g, '')}`)}`;
       window.open(url, '_blank', 'noopener,noreferrer');
       closeModal();
@@ -265,4 +318,5 @@ document.addEventListener('DOMContentLoaded', () => {
   startTelemetryTicker();
   initSimulator();
   initWizard();
+  loadPublicLiveStats();
 });

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeAdFingerprint,
+  computePropertyIdentityKey,
+  detectPriceDrop,
   evaluateAdMatch,
   normalizePersianText,
   parseDescriptionNLP,
@@ -186,5 +188,20 @@ describe('Scorer & Persian NLP Engine', () => {
     const outRes = evaluateAdMatch(outsideAd, rule);
     expect(outRes.eligible).toBe(false);
     expect(outRes.reasons[0]).toContain('محله');
+  });
+
+  it('computes price-insensitive property identity key and validates genuine 5%-45% price drops', () => {
+    const ad1 = makeAd({ totalPrice: 5_000_000_000, area: 100, buildYear: 1400, floorNumber: 2 });
+    const ad2 = makeAd({ totalPrice: 4_400_000_000, area: 100, buildYear: 1400, floorNumber: 2 });
+    expect(computePropertyIdentityKey(ad1)).toBe(computePropertyIdentityKey(ad2));
+    expect(computePropertyIdentityKey(makeAd({ buildYear: null, floorNumber: null }))).toBeNull();
+
+    expect(detectPriceDrop(5_000_000_000, 4_400_000_000)).toEqual({
+      previousPrice: 5_000_000_000,
+      currentPrice: 4_400_000_000,
+      dropPct: 12
+    });
+    expect(detectPriceDrop(5_000_000_000, 4_900_000_000)).toBeNull(); // <5% noise
+    expect(detectPriceDrop(5_000_000_000, 500_000_000)).toBeNull();   // >45% typo outlier
   });
 });

@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
   <link rel="stylesheet" href="/admin/styles.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 </head>
 <body>
@@ -92,6 +93,10 @@
         <div class="form-group">
           <label>کد شهر دیوار (۸۲۳ = علی‌آباد کتول، ۱ = تهران):</label>
           <input type="text" id="r-city-id" value="823" placeholder="823" />
+        </div>
+        <div class="form-group">
+          <label>محله‌های مجاز (اختیاری - جداشده با کاما):</label>
+          <input type="text" id="r-districts" placeholder="مثلاً: فرهنگ, مرکز شهر (خالی = کل شهر)" />
         </div>
         <div class="form-group">
           <label>حداکثر بودجه خرید / ودیعه رهن (تومان):</label>
@@ -383,6 +388,11 @@
 
   <div id="toast-region" aria-live="polite"></div>
 
-  <script src="/admin/app.js"></script>
+  <script defer src="/admin/js/core.js"></script>
+  <script defer src="/admin/js/overview.js"></script>
+  <script defer src="/admin/js/rules.js"></script>
+  <script defer src="/admin/js/channels.js"></script>
+  <script defer src="/admin/js/simulator.js"></script>
+  <script defer src="/admin/js/logs.js"></script>
 </body>
 </html>

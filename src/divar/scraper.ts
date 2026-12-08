@@ -1,5 +1,6 @@
 import { Env, FilterRule, ParsedDivarAd } from '../types';
 import { extractIntFromPersian, inferDealType, normalizePersianText, parseDescriptionNLP, parseExtendedAttributesNLP } from '../engine/scorer';
+import { fetchWithTransientRetry } from '../utils/network';
 
 const DIVAR_HEADERS = {
   'Content-Type': 'application/json',
@@ -27,7 +28,8 @@ export interface DivarSearchResponse {
 export async function searchDivarPostList(
   rule: FilterRule,
   env: Env,
-  pagination?: { lastPostDate: string; page: number; searchUid?: string }
+  pagination?: { lastPostDate: string; page: number; searchUid?: string },
+  onRetry?: () => void
 ): Promise<DivarSearchResponse> {
   const T = Math.min(Math.max(rule.tolerance_pct || 0.15, 0.0), 0.25);
   let cityIds: string[] = ['823']; // Default to Aliabad Katul (823) or custom
@@ -99,11 +101,15 @@ export async function searchDivarPostList(
   }
 
   const baseUrl = env.DIVAR_PROXY_URL || 'https://api.divar.ir';
-  const res = await fetch(`${baseUrl}/v8/postlist/w/search`, {
-    method: 'POST',
-    headers: DIVAR_HEADERS,
-    body: JSON.stringify(payload)
-  });
+  const res = await fetchWithTransientRetry(
+    `${baseUrl}/v8/postlist/w/search`,
+    {
+      method: 'POST',
+      headers: DIVAR_HEADERS,
+      body: JSON.stringify(payload)
+    },
+    { onRetry }
+  );
 
   if (!res.ok) {
     let errDetail = '';
@@ -189,13 +195,18 @@ function convertDivarWebpToJpg(url: string): string {
 export async function fetchDivarPostDetail(
   token: string,
   dealType: 'BUY' | 'RENT',
-  env: Env
+  env: Env,
+  onRetry?: () => void
 ): Promise<ParsedDivarAd | null> {
   const baseUrl = env.DIVAR_PROXY_URL || 'https://api.divar.ir';
-  const res = await fetch(`${baseUrl}/v8/posts-v2/web/${token}`, {
-    method: 'GET',
-    headers: DIVAR_HEADERS
-  });
+  const res = await fetchWithTransientRetry(
+    `${baseUrl}/v8/posts-v2/web/${token}`,
+    {
+      method: 'GET',
+      headers: DIVAR_HEADERS
+    },
+    { onRetry }
+  );
 
   if (!res.ok) return null;
   const raw: any = await res.json();

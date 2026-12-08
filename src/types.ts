@@ -111,6 +111,7 @@ export interface ParsedDivarAd {
   deedStatus?: string;
   buildingFacade?: string;
   loanStatus?: string;
+  priceDrop?: PriceDropInfo | null;
   specs: {
     parking?: boolean;
     elevator?: boolean;
@@ -122,6 +123,19 @@ export interface ParsedDivarAd {
     cooling?: string[];
     heating?: string[];
   };
+}
+
+export interface PriceDropInfo {
+  previousPrice: number;
+  currentPrice: number;
+  dropPct: number;
+}
+
+export interface AuthContext {
+  userId: number;
+  role: 'SUPERADMIN' | 'ADMIN' | 'USER';
+  isSuperAdmin: boolean;
+  authMethod: 'master_token' | 'telegram_webapp';
 }
 
 export interface MatchResult {

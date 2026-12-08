@@ -147,16 +147,16 @@
 
           <div class="hero-stats">
             <div class="stat-box">
-              <span class="stat-val">۲ منبع زنده</span>
-              <span class="stat-lbl">دیوار API v8 + شیپور v10</span>
+              <span class="stat-val" id="liveStatDelivered">۲ منبع زنده</span>
+              <span class="stat-lbl" id="liveStatDeliveredLbl">دیوار API v8 + شیپور v10</span>
             </div>
             <div class="stat-box">
-              <span class="stat-val">امتیاز ±۱۵٪</span>
-              <span class="stat-lbl">تلورانس هوشمند + تطابق ۲ مرحله‌ای</span>
+              <span class="stat-val" id="liveStatRules">امتیاز ±۱۵٪</span>
+              <span class="stat-lbl" id="liveStatRulesLbl">تلورانس هوشمند + تطابق ۲ مرحله‌ای</span>
             </div>
             <div class="stat-box">
-              <span class="stat-val">۷۲ ساعت</span>
-              <span class="stat-lbl">ضدتکرار بین‌منبعی و ضداملاک</span>
+              <span class="stat-val" id="liveStatDedup">۷۲ ساعت</span>
+              <span class="stat-lbl" id="liveStatDedupLbl">ضدتکرار بین‌منبعی و ضداملاک</span>
             </div>
           </div>
         </div>
@@ -457,6 +457,10 @@
       <div class="field">
         <label for="wizChannel">آیدی کانال تلگرام (اختیاری):</label>
         <input type="text" id="wizChannel" placeholder="@aliabadmelk" />
+      </div>
+      <div class="field">
+        <label for="wizPhone">شماره تماس / تلگرام جهت پیگیری (اختیاری):</label>
+        <input type="tel" id="wizPhone" placeholder="09xxxxxxxxx" />
       </div>
       <div class="field">
         <label for="wizCity">شهر هدف:</label>

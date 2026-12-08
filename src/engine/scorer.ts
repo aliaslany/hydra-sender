@@ -1,4 +1,4 @@
-import { FilterRule, MatchResult, ParsedDivarAd, Stage2Filters } from '../types';
+import { FilterRule, MatchResult, ParsedDivarAd, PriceDropInfo, Stage2Filters } from '../types';
 import { isPointInPolygon, parsePolygonJson } from './geo';
 
 const PERSIAN_ARABIC_DIGITS: Record<string, string> = {
@@ -288,26 +288,71 @@ export function computeEquivalentRahn(creditToman: number, rentToman: number): n
   return Math.round(creditToman + rentToman / 0.03);
 }
 
+export function getEffectivePrice(ad: ParsedDivarAd): number {
+  return ad.dealType === 'BUY'
+    ? (ad.totalPrice || 0)
+    : computeEquivalentRahn(ad.credit || 0, ad.rent || 0);
+}
+
+function buildCoreIdentityParts(ad: ParsedDivarAd): {
+  cityKey: string;
+  areaExact: number;
+  beds: string;
+  buildYear: string;
+  floor: string;
+  hasDiscriminator: boolean;
+} | null {
+  if (!ad.area || ad.area <= 0) return null;
+  const cityKey = normalizeCityKey(ad.cityPersian || '');
+  if (!cityKey) return null;
+  const areaExact = Math.round(ad.area);
+  const beds = ad.bedrooms !== null && ad.bedrooms !== undefined ? String(ad.bedrooms) : 'x';
+  const hasYear = ad.buildYear !== null && ad.buildYear !== undefined;
+  const hasFloor = ad.floorNumber !== null && ad.floorNumber !== undefined;
+  return {
+    cityKey,
+    areaExact,
+    beds,
+    buildYear: hasYear ? String(ad.buildYear) : 'x',
+    floor: hasFloor ? String(ad.floorNumber) : 'x',
+    hasDiscriminator: hasYear || hasFloor
+  };
+}
+
 /**
  * Computes a tight structural fingerprint for cross-source deduplication (Divar <-> Sheypoor).
  * Returns null if core dimensions (price, area, city) are missing so incomplete listings don't collide.
  */
 export function computeAdFingerprint(ad: ParsedDivarAd): string | null {
-  const effectivePrice = ad.dealType === 'BUY'
-    ? (ad.totalPrice || 0)
-    : computeEquivalentRahn(ad.credit || 0, ad.rent || 0);
-  if (effectivePrice <= 0 || !ad.area || ad.area <= 0) return null;
-
-  const cityKey = normalizeCityKey(ad.cityPersian || '');
-  if (!cityKey) return null;
+  const effectivePrice = getEffectivePrice(ad);
+  const parts = buildCoreIdentityParts(ad);
+  if (effectivePrice <= 0 || !parts) return null;
 
   const priceStep = ad.dealType === 'BUY' ? 10_000_000 : 1_000_000;
   const priceBucket = Math.round(effectivePrice / priceStep);
-  const areaExact = Math.round(ad.area);
-  const beds = ad.bedrooms !== null && ad.bedrooms !== undefined ? String(ad.bedrooms) : 'x';
-  const buildYear = ad.buildYear !== null && ad.buildYear !== undefined ? String(ad.buildYear) : 'x';
-  const floor = ad.floorNumber !== null && ad.floorNumber !== undefined ? String(ad.floorNumber) : 'x';
-  return `${ad.dealType}:${cityKey}:${priceBucket}:${areaExact}:${beds}:${buildYear}:${floor}`;
+  return `${ad.dealType}:${parts.cityKey}:${priceBucket}:${parts.areaExact}:${parts.beds}:${parts.buildYear}:${parts.floor}`;
+}
+
+/**
+ * Computes a price-insensitive property signature for price-drop tracking.
+ * Requires area, city, and at least buildYear or floorNumber to minimize false collisions.
+ */
+export function computePropertyIdentityKey(ad: ParsedDivarAd): string | null {
+  const parts = buildCoreIdentityParts(ad);
+  if (!parts || !parts.hasDiscriminator) return null;
+  return `${ad.dealType}:${parts.cityKey}:${parts.areaExact}:${parts.beds}:${parts.buildYear}:${parts.floor}`;
+}
+
+/**
+ * Detects genuine asking-price reductions between 5% and 45% (ignoring corrupt/zero-digit outliers).
+ */
+export function detectPriceDrop(previousPrice: number, currentPrice: number): PriceDropInfo | null {
+  if (!previousPrice || previousPrice <= 0 || !currentPrice || currentPrice <= 0 || currentPrice >= previousPrice) {
+    return null;
+  }
+  const dropPct = Math.round(((previousPrice - currentPrice) / previousPrice) * 100);
+  if (dropPct < 5 || dropPct > 45) return null;
+  return { previousPrice, currentPrice, dropPct };
 }
 
 export function parseNormalizedDistricts(districtsJson?: string | null): { named: string[]; hasRawEntries: boolean } {

@@ -123,4 +123,38 @@ describe('Telegram Card Builder', () => {
     expect(firstCaption).not.toContain('09922434338');
     expect(firstCaption).toContain('https://www.sheypoor.com/v/test-467976255.html');
   });
+
+  it('includes price drop highlight banner when priceDrop info is present', () => {
+    const dropAd: ParsedDivarAd = {
+      token: 'drop1',
+      source: 'divar',
+      title: 'آپارتمان ۱۰۰ متری کاهش قیمت',
+      description: 'فوری',
+      cityPersian: 'علی‌آباد کتول',
+      districtPersian: 'مرکز شهر',
+      dealType: 'BUY',
+      totalPrice: 4_500_000_000,
+      pricePerM2: 45_000_000,
+      credit: 0,
+      rent: 0,
+      isConvertible: false,
+      area: 100,
+      bedrooms: 2,
+      buildYear: 1400,
+      floorNumber: 2,
+      floorText: 'طبقه ۲',
+      primaryPhotoUrl: null,
+      imageUrls: [],
+      latitude: null,
+      longitude: null,
+      postTimestamp: Math.floor(Date.now() / 1000),
+      priceDrop: { previousPrice: 5_000_000_000, currentPrice: 4_500_000_000, dropPct: 10 },
+      specs: {}
+    };
+
+    const payload = buildTelegramCardPayload(dropAd, passMatch, baseRule, '@aliabadmelk', false);
+    expect(payload.method).toBe('sendMessage');
+    expect(payload.body.text).toContain('کاهش قیمت استثنایی');
+    expect(payload.body.text).toContain('10٪');
+  });
 });

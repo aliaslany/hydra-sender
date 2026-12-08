@@ -291,4 +291,150 @@ describe('Scheduler Helpers & Orchestration', () => {
     expect(String(binds[9])).toContain('503');
     expect(Number(binds[10])).toBeGreaterThanOrEqual(beforeSec + 115); // ~120s backoff for consecutive_errors=2
   });
+
+  it('persists SKIPPED rejection reasons and flags genuine price drops on SENT ads', async () => {
+    const sentInserts: any[][] = [];
+    const mockDb = {
+      prepare(sql: string) {
+        let currentBinds: any[] = [];
+        const stmt: any = {
+          bind(...args: any[]) {
+            currentBinds = args;
+            return stmt;
+          },
+          async first() {
+            if (sql.includes('property_key = ?') && sql.includes("status = 'SENT'")) {
+              return { effective_price: 5_000_000_000 };
+            }
+            return null;
+          },
+          async all() {
+            if (sql.includes('FROM filter_rules r')) {
+              return {
+                results: [
+                  {
+                    id: 'rule_drop',
+                    channel_id: 'ch_1',
+                    owner_user_id: 1000000,
+                    name: 'Aliabad Drop Rule',
+                    is_active: 1,
+                    city_ids_json: '["823"]',
+                    districts_json: '[]',
+                    deal_type: 'BUY',
+                    property_type: 'ALL_RESIDENTIAL',
+                    divar_category_slug: 'buy-residential',
+                    min_budget: 0,
+                    max_budget: 6_000_000_000,
+                    min_rent: 0,
+                    max_rent: 0,
+                    allow_rahn_conversion: 1,
+                    max_price_per_m2: 0,
+                    min_area: 75,
+                    max_area: 250,
+                    tolerance_pct: 0.15,
+                    min_match_score: 65,
+                    stage2_filters_json: '{}',
+                    exclude_agency: 1,
+                    max_post_age_hours: 24,
+                    source_divar: 1,
+                    source_sheypoor: 0,
+                    chat_id: '@aliabadmelk',
+                    channel_title: 'Aliabad Melk',
+                    phase: 'LIVE',
+                    backfill_target_count: 30,
+                    backfill_queued_count: 0,
+                    pagination_cursor_date: null,
+                    pagination_page: 1,
+                    sheypoor_page: 1,
+                    consecutive_errors: 0,
+                    searches_used_today: 0,
+                    total_ads_sent: 0,
+                    daily_ad_quota: 1000
+                  }
+                ]
+              };
+            }
+            return { results: [] };
+          },
+          async run() {
+            if (sql.includes('INSERT OR IGNORE INTO sent_ads')) {
+              sentInserts.push({ sql, binds: currentBinds } as any);
+            }
+            return { success: true };
+          }
+        };
+        return stmt;
+      },
+      async batch(stmts: any[]) {
+        for (const s of stmts) {
+          if (typeof s.run === 'function') await s.run();
+        }
+        return [];
+      }
+    } as unknown as D1Database;
+
+    const fakeTimestamp = new Date(Date.now() - 600_000).toISOString();
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('/v8/postlist/w/search')) {
+        return {
+          ok: true,
+          json: async () => ({
+            list_widgets: [
+              { widget_type: 'POST_ROW', data: { action: { payload: { token: 'drop_tok' } } } },
+              { widget_type: 'POST_ROW', data: { action: { payload: { token: 'broker_tok' } } } }
+            ],
+            pagination: { data: { last_post_date: null } }
+          })
+        };
+      }
+      if (String(url).includes('drop_tok')) {
+        return {
+          ok: true,
+          json: async () => ({
+            share: { title: 'آپارتمان ۱۰۰ متری', description: 'شخصی بدون واسطه' },
+            web_info: { city_persian: 'علی‌آباد کتول', category_slug_persian: 'فروش آپارتمان', created_at: fakeTimestamp },
+            sections: [
+              {
+                section_name: 'LIST_DATA',
+                widgets: [
+                  { widget_type: 'GROUP_INFO_ROW', data: { items: [{ title: 'متراژ', value: '100' }, { title: 'ساخت', value: '1400' }, { title: 'اتاق', value: '2' }] } },
+                  { widget_type: 'UNEXPANDABLE_ROW', data: { title: 'قیمت کل', value: '4500000000' } }
+                ]
+              }
+            ]
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          share: { title: 'آپارتمان با مشاور املاک', description: 'املاک پارس' },
+          web_info: { city_persian: 'علی‌آباد کتول', category_slug_persian: 'فروش آپارتمان', created_at: fakeTimestamp },
+          sections: [
+            {
+              section_name: 'LIST_DATA',
+              widgets: [
+                { widget_type: 'GROUP_INFO_ROW', data: { items: [{ title: 'متراژ', value: '100' }] } },
+                { widget_type: 'UNEXPANDABLE_ROW', data: { title: 'قیمت کل', value: '4000000000' } }
+              ]
+            }
+          ]
+        })
+      };
+    }));
+
+    await runScheduledTick({
+      DB: mockDb,
+      BOT_TOKEN: 'test-token',
+      DEFAULT_TIMEZONE: 'Asia/Tehran'
+    } as unknown as Env);
+
+    const queuedRow: any = sentInserts.find((x: any) => x.sql.includes("'QUEUED'"));
+    const skippedRow: any = sentInserts.find((x: any) => x.sql.includes("'SKIPPED'"));
+    expect(queuedRow).toBeDefined();
+    expect(queuedRow.binds[8]).toBe(10); // 10% price drop stored in price_drop_pct
+    expect(String(queuedRow.binds[4])).toContain('کاهش قیمت');
+    expect(skippedRow).toBeDefined();
+    expect(String(skippedRow.binds[7])).toContain('املاک'); // rejection reason recorded
+  });
 });

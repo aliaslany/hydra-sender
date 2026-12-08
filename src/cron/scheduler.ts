@@ -1,8 +1,15 @@
 import { ChannelBranding, Env, FilterRule } from '../types';
 import { fetchDivarPostDetail, searchDivarPostList } from '../divar/scraper';
 import { fetchSheypoorPostDetail, resolveSheypoorCitySlugs, searchSheypoorPostList } from '../sheypoor/scraper';
-import { computeAdFingerprint, evaluateAdMatch } from '../engine/scorer';
-import { buildTelegramCardPayload } from '../telegram/cardBuilder';
+import {
+  computeAdFingerprint,
+  computePropertyIdentityKey,
+  detectPriceDrop,
+  evaluateAdMatch,
+  getEffectivePrice
+} from '../engine/scorer';
+import { buildTelegramCardPayload, escapeHtml } from '../telegram/cardBuilder';
+import { notifySuperAdmins } from '../utils/network';
 
 const MAX_SUBREQUESTS_PER_TICK = 42; // Safe headroom under Cloudflare Workers Free Plan's 50 cap
 const MAX_AUTO_PAUSE_ERRORS = 15;
@@ -406,6 +413,8 @@ export async function runScheduledTick(env: Env): Promise<void> {
       let sheypoorSucceeded = !useSheypoor;
 
       // A. Fetch Divar candidates with isolated pagination
+      const countRetry = () => { budget.used++; };
+
       if (useDivar && budget.used < budget.max) {
         try {
           const validCursor = row.pagination_cursor_date && !String(row.pagination_cursor_date).startsWith('sp_') && curDivarPage <= 50;
@@ -414,7 +423,7 @@ export async function runScheduledTick(env: Env): Promise<void> {
             : undefined;
 
           budget.used++;
-          const searchRes = await searchDivarPostList(row as FilterRule, env, divarPagination);
+          const searchRes = await searchDivarPostList(row as FilterRule, env, divarPagination, countRetry);
           divarTokens = isBackfill ? [...searchRes.tokens].reverse() : searchRes.tokens;
           nextDivarCursor = searchRes.nextCursorDate;
           nextDivarPage = isBackfill ? curDivarPage + 1 : 1;
@@ -445,7 +454,7 @@ export async function runScheduledTick(env: Env): Promise<void> {
               break;
             }
             budget.used++;
-            const spRes = await searchSheypoorPostList(row as FilterRule, env, { page: spPage, citySlug });
+            const spRes = await searchSheypoorPostList(row as FilterRule, env, { page: spPage, citySlug }, countRetry);
             for (const tok of spRes.tokens) {
               if (!mergedSpTokens.includes(tok)) mergedSpTokens.push(tok);
             }
@@ -495,12 +504,14 @@ export async function runScheduledTick(env: Env): Promise<void> {
 
         budget.used++;
         const ad = item.source === 'sheypoor'
-          ? await fetchSheypoorPostDetail(item.token, row.deal_type, env)
-          : await fetchDivarPostDetail(item.token, row.deal_type, env);
+          ? await fetchSheypoorPostDetail(item.token, row.deal_type, env, countRetry)
+          : await fetchDivarPostDetail(item.token, row.deal_type, env, countRetry);
         if (!ad) continue;
 
         const evalRes = evaluateAdMatch(ad, row as FilterRule);
         const fingerprint = computeAdFingerprint(ad);
+        const effectivePrice = getEffectivePrice(ad);
+        const propertyKey = computePropertyIdentityKey(ad);
 
         if (evalRes.eligible) {
           // Strict cross-source deduplication only (suppresses Divar <-> Sheypoor duplicates on same channel)
@@ -524,32 +535,64 @@ export async function runScheduledTick(env: Env): Promise<void> {
             if (inTickDup || dup) {
               batchStatements.push(
                 env.DB.prepare(
-                  `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, fingerprint, last_error_msg, discovered_at)
-                   VALUES (?, ?, ?, ?, 'SKIPPED', ?, ?, ?)`
-                ).bind(row.id, row.channel_id, item.token, evalRes.score, fingerprint, 'Duplicate cross-source property', nowSec)
+                  `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, fingerprint, effective_price, property_key, last_error_msg, discovered_at)
+                   VALUES (?, ?, ?, ?, 'SKIPPED', ?, ?, ?, ?, ?)`
+                ).bind(
+                  row.id, row.channel_id, item.token, evalRes.score,
+                  fingerprint, effectivePrice || null, propertyKey, 'Duplicate cross-source property', nowSec
+                )
               );
               continue;
             }
             queuedFingerprintsThisTick.set(fingerprint, item.source);
           }
 
+          // Detect genuine >= 5% price reduction on previously sent identical property specs
+          let priceDropPct: number | null = null;
+          if (propertyKey && effectivePrice > 0) {
+            const prevSent: any = await env.DB.prepare(
+              `SELECT effective_price FROM sent_ads
+               WHERE channel_id = ?
+                 AND property_key = ?
+                 AND status = 'SENT'
+                 AND effective_price > ?
+                 AND discovered_at >= ?
+               ORDER BY discovered_at DESC
+               LIMIT 1`
+            ).bind(row.channel_id, propertyKey, effectivePrice, nowSec - SKIPPED_RETENTION_SECONDS).first();
+            const dropInfo = prevSent?.effective_price
+              ? detectPriceDrop(Number(prevSent.effective_price), effectivePrice)
+              : null;
+            if (dropInfo) {
+              ad.priceDrop = dropInfo;
+              priceDropPct = dropInfo.dropPct;
+            }
+          }
+
           const cardPayload = buildTelegramCardPayload(ad, evalRes, row as FilterRule, row.chat_id, isBackfill, branding);
           batchStatements.push(
             env.DB.prepare(
-              `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, card_payload_json, fingerprint, discovered_at)
-               VALUES (?, ?, ?, ?, 'QUEUED', ?, ?, ?)`
-            ).bind(row.id, row.channel_id, item.token, evalRes.score, JSON.stringify(cardPayload), fingerprint, nowSec)
+              `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, card_payload_json, fingerprint, effective_price, property_key, price_drop_pct, discovered_at)
+               VALUES (?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              row.id, row.channel_id, item.token, evalRes.score,
+              JSON.stringify(cardPayload), fingerprint, effectivePrice || null, propertyKey, priceDropPct, nowSec
+            )
           );
           queuedThisRule++;
           if (isBackfill && (row.backfill_queued_count + queuedThisRule) >= row.backfill_target_count) {
             break;
           }
         } else {
+          const skipReason = (evalRes.reasons[0] || `امتیاز (${evalRes.score}) کمتر از حد نصاب`).slice(0, 250);
           batchStatements.push(
             env.DB.prepare(
-              `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, fingerprint, discovered_at)
-               VALUES (?, ?, ?, ?, 'SKIPPED', ?, ?)`
-            ).bind(row.id, row.channel_id, item.token, evalRes.score, fingerprint, nowSec)
+              `INSERT OR IGNORE INTO sent_ads (rule_id, channel_id, post_token, match_score, status, fingerprint, effective_price, property_key, last_error_msg, discovered_at)
+               VALUES (?, ?, ?, ?, 'SKIPPED', ?, ?, ?, ?, ?)`
+            ).bind(
+              row.id, row.channel_id, item.token, evalRes.score,
+              fingerprint, effectivePrice || null, propertyKey, skipReason, nowSec
+            )
           );
         }
       }
@@ -634,6 +677,18 @@ export async function runScheduledTick(env: Env): Promise<void> {
           `INSERT INTO system_logs (level, component, rule_id, message) VALUES ('ERROR', 'SCHEDULER', ?, ?)`
         ).bind(row.id, autoPause ? `Rule auto-paused after ${nextErrCount} errors: ${errMsg}` : errMsg)
       ]);
+
+      if (autoPause === 1 && budget.used < budget.max) {
+        await notifySuperAdmins(
+          env,
+          `🚨 <b>توقف خودکار فیلتر به دلیل خطاهای پیاپی</b>\n` +
+            `• فیلتر: <b>${escapeHtml(row.name || row.id)}</b>\n` +
+            `• کانال: <code>${escapeHtml(row.chat_id || '')}</code>\n` +
+            `• تعداد خطا: ${nextErrCount}\n` +
+            `• خطا: <code>${escapeHtml(errMsg)}</code>`,
+          () => { budget.used++; }
+        );
+      }
     }
   }
 

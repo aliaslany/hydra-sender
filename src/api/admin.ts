@@ -1,21 +1,9 @@
-import { ChannelBranding, Env, FilterRule, ParsedDivarAd } from '../types';
+import { AuthContext, ChannelBranding, Env, FilterRule, ParsedDivarAd } from '../types';
 import { fetchDivarPostDetail } from '../divar/scraper';
 import { fetchSheypoorPostDetail } from '../sheypoor/scraper';
 import { evaluateAdMatch, normalizeStringArray } from '../engine/scorer';
 import { buildTelegramCardPayload } from '../telegram/cardBuilder';
-
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Telegram-Init-Data'
-};
-
-function jsonResponse(data: any, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-  });
-}
+import { authenticateAdminRequest, buildCorsHeaders, jsonWithCors } from './auth';
 
 function normalizeStage2Input(raw: any): Record<string, any> {
   if (!raw || typeof raw !== 'object') return {};
@@ -84,43 +72,97 @@ async function resetRuleSyncState(db: D1Database, ruleId: string): Promise<void>
   ]);
 }
 
+async function loadOwnedRecord(
+  db: D1Database,
+  table: 'filter_rules' | 'channels',
+  id: string,
+  auth: AuthContext
+): Promise<{ row: any | null; forbidden: boolean }> {
+  const row: any = await db.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(id).first();
+  if (!row) return { row: null, forbidden: false };
+  if (!auth.isSuperAdmin && Number(row.owner_user_id) !== auth.userId) {
+    return { row, forbidden: true };
+  }
+  return { row, forbidden: false };
+}
+
 export async function handleAdminApi(request: Request, env: Env): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: buildCorsHeaders(request) });
   }
 
-  const authHeader = request.headers.get('Authorization') || '';
-  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-  if (!env.ADMIN_MASTER_TOKEN || token !== env.ADMIN_MASTER_TOKEN) {
-    return jsonResponse({ error: 'Unauthorized: Invalid ADMIN_MASTER_TOKEN' }, 401);
-  }
+  const json = (data: any, status = 200) => jsonWithCors(data, request, status);
+  const { auth, errorResponse } = await authenticateAdminRequest(request, env);
+  if (errorResponse || !auth) return errorResponse!;
 
   const url = new URL(request.url);
   const path = url.pathname;
+  const ownerOnly = !auth.isSuperAdmin;
 
   try {
     // 1. GET /api/admin/overview
     if (path === '/api/admin/overview' && request.method === 'GET') {
-      const [subsCount, chCount, rulesRows, sentToday, recentSentRows] = await env.DB.batch([
-        env.DB.prepare(`SELECT COUNT(*) as cnt FROM subscriptions WHERE status = 'ACTIVE'`),
-        env.DB.prepare(`SELECT COUNT(*) as cnt FROM channels WHERE is_enabled = 1`),
-        env.DB.prepare(
-          `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
+      const subSql = ownerOnly
+        ? `SELECT COUNT(*) as cnt FROM subscriptions WHERE status = 'ACTIVE' AND user_id = ?`
+        : `SELECT COUNT(*) as cnt FROM subscriptions WHERE status = 'ACTIVE'`;
+      const chSql = ownerOnly
+        ? `SELECT COUNT(*) as cnt FROM channels WHERE is_enabled = 1 AND owner_user_id = ?`
+        : `SELECT COUNT(*) as cnt FROM channels WHERE is_enabled = 1`;
+      const rulesSql = ownerOnly
+        ? `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
                   s.consecutive_errors, s.last_error_msg, s.last_polled_at, s.is_auto_paused, s.next_retry_at
            FROM filter_rules r
            LEFT JOIN channels c ON r.channel_id = c.id
            LEFT JOIN sync_state s ON r.id = s.rule_id
+           WHERE r.owner_user_id = ?
            ORDER BY r.created_at DESC`
-        ),
-        env.DB.prepare(`SELECT COUNT(*) as cnt FROM sent_ads WHERE status = 'SENT' AND sent_at >= unixepoch() - 86400`),
-        env.DB.prepare(
-          `SELECT sa.rule_id, sa.post_token, sa.match_score, sa.status, sa.sent_at, r.name as rule_name, c.chat_id
+        : `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
+                  s.consecutive_errors, s.last_error_msg, s.last_polled_at, s.is_auto_paused, s.next_retry_at
+           FROM filter_rules r
+           LEFT JOIN channels c ON r.channel_id = c.id
+           LEFT JOIN sync_state s ON r.id = s.rule_id
+           ORDER BY r.created_at DESC`;
+      const sentSql = ownerOnly
+        ? `SELECT COUNT(*) as cnt FROM sent_ads sa JOIN filter_rules r ON sa.rule_id = r.id
+           WHERE sa.status = 'SENT' AND sa.sent_at >= unixepoch() - 86400 AND r.owner_user_id = ?`
+        : `SELECT COUNT(*) as cnt FROM sent_ads WHERE status = 'SENT' AND sent_at >= unixepoch() - 86400`;
+      const recentSql = ownerOnly
+        ? `SELECT sa.rule_id, sa.post_token, sa.match_score, sa.status, sa.sent_at, r.name as rule_name, c.chat_id
+           FROM sent_ads sa
+           JOIN filter_rules r ON sa.rule_id = r.id
+           JOIN channels c ON sa.channel_id = c.id
+           WHERE r.owner_user_id = ?
+           ORDER BY sa.discovered_at DESC
+           LIMIT 10`
+        : `SELECT sa.rule_id, sa.post_token, sa.match_score, sa.status, sa.sent_at, r.name as rule_name, c.chat_id
            FROM sent_ads sa
            JOIN filter_rules r ON sa.rule_id = r.id
            JOIN channels c ON sa.channel_id = c.id
            ORDER BY sa.discovered_at DESC
-           LIMIT 10`
-        )
+           LIMIT 10`;
+      const rejectSql = ownerOnly
+        ? `SELECT COALESCE(NULLIF(sa.last_error_msg, ''), 'سایر / عدم تطابق معیارها') as reason, COUNT(*) as cnt
+           FROM sent_ads sa
+           JOIN filter_rules r ON sa.rule_id = r.id
+           WHERE sa.status = 'SKIPPED' AND sa.discovered_at >= unixepoch() - 604800 AND r.owner_user_id = ?
+           GROUP BY reason
+           ORDER BY cnt DESC
+           LIMIT 6`
+        : `SELECT COALESCE(NULLIF(last_error_msg, ''), 'سایر / عدم تطابق معیارها') as reason, COUNT(*) as cnt
+           FROM sent_ads
+           WHERE status = 'SKIPPED' AND discovered_at >= unixepoch() - 604800
+           GROUP BY reason
+           ORDER BY cnt DESC
+           LIMIT 6`;
+
+      const bindIfScoped = (sql: string) => ownerOnly ? env.DB.prepare(sql).bind(auth.userId) : env.DB.prepare(sql);
+      const [subsCount, chCount, rulesRows, sentToday, recentSentRows, rejectRows] = await env.DB.batch([
+        bindIfScoped(subSql),
+        bindIfScoped(chSql),
+        bindIfScoped(rulesSql),
+        bindIfScoped(sentSql),
+        bindIfScoped(recentSql),
+        bindIfScoped(rejectSql)
       ]);
 
       const rules = (rulesRows.results || []) as any[];
@@ -128,7 +170,8 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       const liveRules = rules.filter((r) => r.phase === 'LIVE').length;
       const errorRules = rules.filter((r) => Number(r.is_auto_paused) === 1 || Number(r.consecutive_errors) > 0).length;
 
-      return jsonResponse({
+      return json({
+        auth,
         overview: {
           activeSubscriptions: (subsCount.results?.[0] as any)?.cnt || 0,
           activeChannels: (chCount.results?.[0] as any)?.cnt || 0,
@@ -138,7 +181,8 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
           adsSentToday: (sentToday.results?.[0] as any)?.cnt || 0
         },
         rules,
-        recentSent: recentSentRows.results || []
+        recentSent: recentSentRows.results || [],
+        rejectionBreakdown: rejectRows.results || []
       });
     }
 
@@ -151,31 +195,35 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       const validStatuses = ['SENT', 'QUEUED', 'SKIPPED', 'FAILED'];
       const hasStatusFilter = validStatuses.includes(statusFilter);
 
+      const conditions: string[] = [];
+      const baseBinds: any[] = [];
+      if (ownerOnly) {
+        conditions.push('r.owner_user_id = ?');
+        baseBinds.push(auth.userId);
+      }
+      if (hasStatusFilter) {
+        conditions.push('sa.status = ?');
+        baseBinds.push(statusFilter);
+      }
+
       if (since > 0) {
+        const sinceConds = ['sa.discovered_at > ?', ...conditions];
         const sql = `SELECT sa.rule_id, sa.channel_id, sa.post_token, sa.match_score, sa.status,
-                            sa.telegram_message_id, sa.last_error_msg, sa.discovered_at, sa.sent_at,
+                            sa.telegram_message_id, sa.last_error_msg, sa.price_drop_pct, sa.discovered_at, sa.sent_at,
                             r.name as rule_name, c.chat_id
                      FROM sent_ads sa
                      LEFT JOIN filter_rules r ON sa.rule_id = r.id
                      LEFT JOIN channels c ON sa.channel_id = c.id
-                     WHERE sa.discovered_at > ? ${hasStatusFilter ? 'AND sa.status = ?' : ''}
+                     WHERE ${sinceConds.join(' AND ')}
                      ORDER BY sa.discovered_at DESC, sa.rowid DESC
                      LIMIT 50`;
-        const stmt = hasStatusFilter
-          ? env.DB.prepare(sql).bind(since, statusFilter)
-          : env.DB.prepare(sql).bind(since);
-        const recent = await stmt.all();
-
-        return jsonResponse({
-          ok: true,
-          activities: recent.results || [],
-          hasMore: false
-        });
+        const recent = await env.DB.prepare(sql).bind(since, ...baseBinds).all();
+        return json({ ok: true, activities: recent.results || [], hasMore: false });
       }
 
-      const whereClause = hasStatusFilter ? `WHERE sa.status = ?` : '';
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const listSql = `SELECT sa.rule_id, sa.channel_id, sa.post_token, sa.match_score, sa.status,
-                              sa.telegram_message_id, sa.last_error_msg, sa.discovered_at, sa.sent_at,
+                              sa.telegram_message_id, sa.last_error_msg, sa.price_drop_pct, sa.discovered_at, sa.sent_at,
                               r.name as rule_name, c.chat_id
                        FROM sent_ads sa
                        LEFT JOIN filter_rules r ON sa.rule_id = r.id
@@ -183,21 +231,16 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
                        ${whereClause}
                        ORDER BY sa.discovered_at DESC, sa.rowid DESC
                        LIMIT ? OFFSET ?`;
-      const countSql = `SELECT count(*) as total FROM sent_ads sa ${whereClause}`;
+      const countSql = `SELECT count(*) as total FROM sent_ads sa LEFT JOIN filter_rules r ON sa.rule_id = r.id ${whereClause}`;
 
       const [rowsRes, countRes] = await env.DB.batch([
-        hasStatusFilter
-          ? env.DB.prepare(listSql).bind(statusFilter, limit, offset)
-          : env.DB.prepare(listSql).bind(limit, offset),
-        hasStatusFilter
-          ? env.DB.prepare(countSql).bind(statusFilter)
-          : env.DB.prepare(countSql)
+        env.DB.prepare(listSql).bind(...baseBinds, limit, offset),
+        env.DB.prepare(countSql).bind(...baseBinds)
       ]);
 
       const total = Number((countRes.results?.[0] as any)?.total || 0);
       const activities = rowsRes.results || [];
-
-      return jsonResponse({
+      return json({
         ok: true,
         activities,
         offset,
@@ -211,24 +254,34 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
     if (path === '/api/admin/activities/retry-failed' && request.method === 'POST') {
       const body: any = await request.json().catch(() => ({}));
       if (body.rule_id && body.post_token) {
+        const { row, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', String(body.rule_id), auth);
+        if (!row) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+        if (forbidden) return json({ error: 'دسترسی غیرمجاز به فیلتر کاربر دیگر' }, 403);
         const res = await env.DB.prepare(
           `UPDATE sent_ads SET status = 'QUEUED', last_error_msg = NULL WHERE rule_id = ? AND post_token = ? AND status = 'FAILED' AND card_payload_json IS NOT NULL`
         ).bind(String(body.rule_id), String(body.post_token)).run();
-        return jsonResponse({ ok: true, requeued: res.meta?.changes || 0 });
+        return json({ ok: true, requeued: res.meta?.changes || 0 });
       }
       const cutoff = Math.floor(Date.now() / 1000) - 48 * 3600;
-      const res = await env.DB.prepare(
-        `UPDATE sent_ads
-         SET status = 'QUEUED', last_error_msg = NULL
-         WHERE status = 'FAILED' AND discovered_at >= ? AND card_payload_json IS NOT NULL`
-      ).bind(cutoff).run();
-      return jsonResponse({ ok: true, requeued: res.meta?.changes || 0 });
+      const scopeSql = ownerOnly ? ` AND rule_id IN (SELECT id FROM filter_rules WHERE owner_user_id = ?)` : '';
+      const stmt = ownerOnly
+        ? env.DB.prepare(
+            `UPDATE sent_ads SET status = 'QUEUED', last_error_msg = NULL
+             WHERE status = 'FAILED' AND discovered_at >= ? AND card_payload_json IS NOT NULL${scopeSql}`
+          ).bind(cutoff, auth.userId)
+        : env.DB.prepare(
+            `UPDATE sent_ads SET status = 'QUEUED', last_error_msg = NULL
+             WHERE status = 'FAILED' AND discovered_at >= ? AND card_payload_json IS NOT NULL`
+          ).bind(cutoff);
+      const res = await stmt.run();
+      return json({ ok: true, requeued: res.meta?.changes || 0 });
     }
 
-    // 1.7. GET /api/admin/logs & POST /api/admin/logs/clear
+    // 1.7. GET /api/admin/logs & /api/admin/logs/clear & /api/admin/leads (SuperAdmin only)
     if (path === '/api/admin/logs' && request.method === 'GET') {
+      if (!auth.isSuperAdmin) return json({ error: 'فقط مدیر ارشد به گزارش‌های سیستمی دسترسی دارد' }, 403);
       const limit = Math.min(100, Math.max(10, parseInt(url.searchParams.get('limit') || '50', 10)));
-      const [logsRes, errRulesRes] = await env.DB.batch([
+      const [logsRes, errRulesRes, leadsRes] = await env.DB.batch([
         env.DB.prepare(
           `SELECT l.*, r.name as rule_name
            FROM system_logs l
@@ -243,46 +296,67 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
            LEFT JOIN channels c ON r.channel_id = c.id
            WHERE s.consecutive_errors > 0 OR COALESCE(s.is_auto_paused, 0) = 1 OR s.last_error_msg IS NOT NULL
            ORDER BY s.consecutive_errors DESC`
-        )
+        ),
+        env.DB.prepare(`SELECT * FROM onboarding_leads ORDER BY created_at DESC LIMIT 25`)
       ]);
-      return jsonResponse({
+      return json({
         ok: true,
         logs: logsRes.results || [],
-        erroredRules: errRulesRes.results || []
+        erroredRules: errRulesRes.results || [],
+        leads: leadsRes.results || []
       });
     }
 
     if (path === '/api/admin/logs/clear' && request.method === 'POST') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(`DELETE FROM system_logs`).run();
-      return jsonResponse({ ok: true });
+      return json({ ok: true });
+    }
+
+    if (path === '/api/admin/leads' && request.method === 'GET') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
+      const leadsRes = await env.DB.prepare(`SELECT * FROM onboarding_leads ORDER BY created_at DESC LIMIT 50`).all();
+      return json({ ok: true, leads: leadsRes.results || [] });
     }
 
     // 2. GET & POST /api/admin/rules
     if (path === '/api/admin/rules' && request.method === 'GET') {
-      const res = await env.DB.prepare(
-        `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
-                s.consecutive_errors, s.last_error_msg, s.is_auto_paused, s.next_retry_at
-         FROM filter_rules r
-         LEFT JOIN channels c ON r.channel_id = c.id
-         LEFT JOIN sync_state s ON r.id = s.rule_id
-         ORDER BY r.created_at DESC`
-      ).all();
-      return jsonResponse({ rules: res.results || [] });
+      const sql = ownerOnly
+        ? `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
+                  s.consecutive_errors, s.last_error_msg, s.is_auto_paused, s.next_retry_at
+           FROM filter_rules r
+           LEFT JOIN channels c ON r.channel_id = c.id
+           LEFT JOIN sync_state s ON r.id = s.rule_id
+           WHERE r.owner_user_id = ?
+           ORDER BY r.created_at DESC`
+        : `SELECT r.*, c.chat_id, s.phase, s.backfill_target_count, s.backfill_dispatched_count,
+                  s.consecutive_errors, s.last_error_msg, s.is_auto_paused, s.next_retry_at
+           FROM filter_rules r
+           LEFT JOIN channels c ON r.channel_id = c.id
+           LEFT JOIN sync_state s ON r.id = s.rule_id
+           ORDER BY r.created_at DESC`;
+      const res = ownerOnly
+        ? await env.DB.prepare(sql).bind(auth.userId).all()
+        : await env.DB.prepare(sql).all();
+      return json({ rules: res.results || [] });
     }
 
     if (path === '/api/admin/rules' && request.method === 'POST') {
       const body: any = await request.json();
       const chatId: string = (body.channel_chat_id || body.chat_id || '@aliabadmelk').trim();
-      const ownerId = Number(body.owner_user_id) || 1000000;
+      const ownerId = auth.isSuperAdmin ? (Number(body.owner_user_id) || auth.userId) : auth.userId;
       const ruleId = `rule_${Date.now()}`;
 
       await env.DB.prepare(
-        `INSERT INTO users (telegram_id, role) VALUES (?, 'SUPERADMIN') ON CONFLICT(telegram_id) DO NOTHING`
-      ).bind(ownerId).run();
+        `INSERT INTO users (telegram_id, role) VALUES (?, ?) ON CONFLICT(telegram_id) DO NOTHING`
+      ).bind(ownerId, auth.isSuperAdmin ? 'SUPERADMIN' : 'USER').run();
 
       let channelId = `ch_${chatId.replace(/[^a-zA-Z0-9]/g, '')}`;
-      const existingCh: any = await env.DB.prepare(`SELECT id FROM channels WHERE chat_id = ?`).bind(chatId).first();
+      const existingCh: any = await env.DB.prepare(`SELECT id, owner_user_id FROM channels WHERE chat_id = ?`).bind(chatId).first();
       if (existingCh) {
+        if (!auth.isSuperAdmin && Number(existingCh.owner_user_id) !== auth.userId) {
+          return json({ error: 'این کانال متعلق به کاربر دیگری است' }, 403);
+        }
         channelId = existingCh.id;
         await env.DB.prepare(`UPDATE channels SET is_enabled = 1 WHERE id = ?`).bind(channelId).run();
       } else {
@@ -341,21 +415,27 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
         ).bind(ruleId, Number(body.backfill_target_count) || 30)
       ]);
 
-      return jsonResponse({ ok: true, rule_id: ruleId });
+      return json({ ok: true, rule_id: ruleId });
     }
 
     // Dedicated Reset Backfill endpoint: POST /api/admin/rules/:id/reset-backfill
     const matchResetBackfill = path.match(/^\/api\/admin\/rules\/([^\/]+)\/reset-backfill$/);
     if (matchResetBackfill && request.method === 'POST') {
       const ruleId = matchResetBackfill[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', ruleId, auth);
+      if (!row) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await resetRuleSyncState(env.DB, ruleId);
-      return jsonResponse({ ok: true, rule_id: ruleId, phase: 'BACKFILL' });
+      return json({ ok: true, rule_id: ruleId, phase: 'BACKFILL' });
     }
 
     // Resume Auto-Paused / Errored Rule: POST /api/admin/rules/:id/resume
     const matchRuleResume = path.match(/^\/api\/admin\/rules\/([^\/]+)\/resume$/);
     if (matchRuleResume && request.method === 'POST') {
       const ruleId = matchRuleResume[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', ruleId, auth);
+      if (!row) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(
         `UPDATE sync_state
          SET phase = CASE WHEN phase = 'ERROR' THEN 'LIVE' ELSE phase END,
@@ -367,7 +447,7 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
              is_auto_paused = 0
          WHERE rule_id = ?`
       ).bind(ruleId).run();
-      return jsonResponse({ ok: true, rule_id: ruleId });
+      return json({ ok: true, rule_id: ruleId });
     }
 
     // Edit Rule: PUT /api/admin/rules/:id
@@ -376,21 +456,23 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       const ruleId = matchRuleId[1];
       const body: any = await request.json();
 
+      const { row: existing, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', ruleId, auth);
+      if (!existing) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
+
       if (body.reset_backfill === true && !body.name) {
         await resetRuleSyncState(env.DB, ruleId);
-        return jsonResponse({ ok: true, rule_id: ruleId, phase: 'BACKFILL' });
-      }
-
-      const existing: any = await env.DB.prepare(`SELECT * FROM filter_rules WHERE id = ?`).bind(ruleId).first();
-      if (!existing) {
-        return jsonResponse({ error: 'قانون فیلتر یافت نشد' }, 404);
+        return json({ ok: true, rule_id: ruleId, phase: 'BACKFILL' });
       }
 
       let updatedChannelId = existing.channel_id;
       if (body.channel_chat_id) {
         const newChatId = body.channel_chat_id.trim();
-        const existingCh: any = await env.DB.prepare(`SELECT id FROM channels WHERE chat_id = ?`).bind(newChatId).first();
+        const existingCh: any = await env.DB.prepare(`SELECT id, owner_user_id FROM channels WHERE chat_id = ?`).bind(newChatId).first();
         if (existingCh) {
+          if (!auth.isSuperAdmin && Number(existingCh.owner_user_id) !== auth.userId) {
+            return json({ error: 'این کانال متعلق به کاربر دیگری است' }, 403);
+          }
           updatedChannelId = existingCh.id;
           await env.DB.prepare(`UPDATE channels SET is_enabled = 1 WHERE id = ?`).bind(updatedChannelId).run();
         } else {
@@ -398,7 +480,7 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
           await env.DB.prepare(
             `INSERT INTO channels (id, owner_user_id, chat_id, title, bot_is_admin, can_post_messages, is_enabled)
              VALUES (?, ?, ?, ?, 1, 1, 1) ON CONFLICT(chat_id) DO UPDATE SET is_enabled=1`
-          ).bind(updatedChannelId, existing.owner_user_id || 1000000, newChatId, newChatId).run();
+          ).bind(updatedChannelId, existing.owner_user_id || auth.userId, newChatId, newChatId).run();
         }
       }
 
@@ -470,7 +552,6 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
         )
       ];
 
-      // Discard queued payloads pinned to the previous channel's chat_id/branding
       if (updatedChannelId !== existing.channel_id) {
         updateStmts.push(
           env.DB.prepare(`DELETE FROM sent_ads WHERE rule_id = ? AND status = 'QUEUED'`).bind(ruleId)
@@ -478,54 +559,74 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       }
 
       await env.DB.batch(updateStmts);
-
       if (body.reset_backfill === true) {
         await resetRuleSyncState(env.DB, ruleId);
       }
-
-      return jsonResponse({ ok: true, rule_id: ruleId });
+      return json({ ok: true, rule_id: ruleId });
     }
 
     // Delete Rule: DELETE /api/admin/rules/:id
     if (matchRuleId && request.method === 'DELETE') {
       const ruleId = matchRuleId[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', ruleId, auth);
+      if (!row) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(`DELETE FROM filter_rules WHERE id = ?`).bind(ruleId).run();
-      return jsonResponse({ ok: true, deleted_rule_id: ruleId });
+      return json({ ok: true, deleted_rule_id: ruleId });
     }
 
     // Toggle Rule Status: POST /api/admin/rules/:id/toggle
     const matchRuleToggle = path.match(/^\/api\/admin\/rules\/([^\/]+)\/toggle$/);
     if (matchRuleToggle && request.method === 'POST') {
       const ruleId = matchRuleToggle[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'filter_rules', ruleId, auth);
+      if (!row) return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(`UPDATE filter_rules SET is_active = (CASE WHEN is_active = 1 THEN 0 ELSE 1 END) WHERE id = ?`).bind(ruleId).run();
       const updated: any = await env.DB.prepare(`SELECT is_active FROM filter_rules WHERE id = ?`).bind(ruleId).first();
-      return jsonResponse({ ok: true, rule_id: ruleId, is_active: updated?.is_active });
+      return json({ ok: true, rule_id: ruleId, is_active: updated?.is_active });
     }
 
     // 3. Channels Management: GET, POST, PUT, DELETE /api/admin/channels
     if (path === '/api/admin/channels' && request.method === 'GET') {
-      const res = await env.DB.prepare(
-        `SELECT c.*, u.username as owner_username, u.full_name as owner_name,
-                COUNT(r.id) as rule_count
-         FROM channels c
-         LEFT JOIN users u ON c.owner_user_id = u.telegram_id
-         LEFT JOIN filter_rules r ON c.id = r.channel_id
-         GROUP BY c.id
-         ORDER BY c.created_at DESC`
-      ).all();
-      return jsonResponse({ channels: res.results || [] });
+      const sql = ownerOnly
+        ? `SELECT c.*, u.username as owner_username, u.full_name as owner_name,
+                  COUNT(r.id) as rule_count
+           FROM channels c
+           LEFT JOIN users u ON c.owner_user_id = u.telegram_id
+           LEFT JOIN filter_rules r ON c.id = r.channel_id
+           WHERE c.owner_user_id = ?
+           GROUP BY c.id
+           ORDER BY c.created_at DESC`
+        : `SELECT c.*, u.username as owner_username, u.full_name as owner_name,
+                  COUNT(r.id) as rule_count
+           FROM channels c
+           LEFT JOIN users u ON c.owner_user_id = u.telegram_id
+           LEFT JOIN filter_rules r ON c.id = r.channel_id
+           GROUP BY c.id
+           ORDER BY c.created_at DESC`;
+      const res = ownerOnly
+        ? await env.DB.prepare(sql).bind(auth.userId).all()
+        : await env.DB.prepare(sql).all();
+      return json({ channels: res.results || [] });
     }
 
     if (path === '/api/admin/channels' && request.method === 'POST') {
       const body: any = await request.json();
       const chatId: string = (body.chat_id || '').trim();
-      if (!chatId) return jsonResponse({ error: 'chat_id is required' }, 400);
-      const channelId = `ch_${chatId.replace(/[^a-zA-Z0-9]/g, '')}`;
-      const ownerId = Number(body.owner_user_id) || 1000000;
+      if (!chatId) return json({ error: 'chat_id is required' }, 400);
+      const existingCh: any = await env.DB.prepare(`SELECT id, owner_user_id FROM channels WHERE chat_id = ?`).bind(chatId).first();
+      if (existingCh && !auth.isSuperAdmin && Number(existingCh.owner_user_id) !== auth.userId) {
+        return json({ error: 'این کانال قبلاً توسط کاربر دیگری ثبت شده است' }, 403);
+      }
+
+      const channelId = existingCh?.id || `ch_${chatId.replace(/[^a-zA-Z0-9]/g, '')}`;
+      const ownerId = auth.isSuperAdmin ? (Number(body.owner_user_id) || auth.userId) : auth.userId;
       const hashtagsJson = Array.isArray(body.brand_hashtags) ? JSON.stringify(body.brand_hashtags) : null;
 
       await env.DB.batch([
-        env.DB.prepare(`INSERT INTO users (telegram_id, role) VALUES (?, 'SUPERADMIN') ON CONFLICT(telegram_id) DO NOTHING`).bind(ownerId),
+        env.DB.prepare(`INSERT INTO users (telegram_id, role) VALUES (?, ?) ON CONFLICT(telegram_id) DO NOTHING`)
+          .bind(ownerId, auth.isSuperAdmin ? 'SUPERADMIN' : 'USER'),
         env.DB.prepare(
           `INSERT INTO channels (id, owner_user_id, chat_id, title, bot_is_admin, can_post_messages, is_enabled, contact_mobile, contact_phone, office_address, brand_hashtags_json)
            VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?)
@@ -547,16 +648,18 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
           hashtagsJson
         )
       ]);
-
-      return jsonResponse({ ok: true, channel_id: channelId, chat_id: chatId });
+      return json({ ok: true, channel_id: channelId, chat_id: chatId });
     }
 
     const matchChannelPut = path.match(/^\/api\/admin\/channels\/([^\/]+)$/);
     if (matchChannelPut && request.method === 'PUT') {
       const chId = matchChannelPut[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'channels', chId, auth);
+      if (!row) return json({ error: 'کانال یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
+
       const body: any = await request.json();
       const hashtagsJson = Array.isArray(body.brand_hashtags) ? JSON.stringify(body.brand_hashtags) : null;
-
       await env.DB.prepare(
         `UPDATE channels
          SET title = COALESCE(?, title),
@@ -573,47 +676,57 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
         hashtagsJson,
         chId
       ).run();
-      return jsonResponse({ ok: true, channel_id: chId });
+      return json({ ok: true, channel_id: chId });
     }
 
     const matchChannelToggle = path.match(/^\/api\/admin\/channels\/([^\/]+)\/toggle$/);
     if (matchChannelToggle && request.method === 'POST') {
       const chId = matchChannelToggle[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'channels', chId, auth);
+      if (!row) return json({ error: 'کانال یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(`UPDATE channels SET is_enabled = (CASE WHEN is_enabled = 1 THEN 0 ELSE 1 END) WHERE id = ?`).bind(chId).run();
       const updated: any = await env.DB.prepare(`SELECT is_enabled FROM channels WHERE id = ?`).bind(chId).first();
-      return jsonResponse({ ok: true, channel_id: chId, is_enabled: updated?.is_enabled });
+      return json({ ok: true, channel_id: chId, is_enabled: updated?.is_enabled });
     }
 
     const matchChannelDelete = path.match(/^\/api\/admin\/channels\/([^\/]+)$/);
     if (matchChannelDelete && request.method === 'DELETE') {
       const chId = matchChannelDelete[1];
+      const { row, forbidden } = await loadOwnedRecord(env.DB, 'channels', chId, auth);
+      if (!row) return json({ error: 'کانال یافت نشد' }, 404);
+      if (forbidden) return json({ error: 'دسترسی غیرمجاز' }, 403);
       await env.DB.prepare(`DELETE FROM channels WHERE id = ?`).bind(chId).run();
-      return jsonResponse({ ok: true, deleted_channel_id: chId });
+      return json({ ok: true, deleted_channel_id: chId });
     }
 
-    // 4. Subscriptions & Users Management: GET & POST /api/admin/subscriptions
+    // 4. Subscriptions & Users Management (SuperAdmin only)
     if (path === '/api/admin/subscriptions' && request.method === 'GET') {
+      if (!auth.isSuperAdmin) return json({ error: 'فقط مدیر ارشد به مدیریت اشتراک‌ها دسترسی دارد' }, 403);
       const [usersRes, plansRes] = await env.DB.batch([
         env.DB.prepare(
           `SELECT u.*, s.id as sub_id, s.plan_id, s.status as sub_status, s.starts_at, s.expires_at,
                   s.searches_used_today, s.total_ads_sent, p.name_fa as plan_name, p.daily_ad_quota
            FROM users u
-           LEFT JOIN subscriptions s ON u.telegram_id = s.user_id AND s.status = 'ACTIVE'
+           LEFT JOIN subscriptions s ON s.id = (
+             SELECT s2.id FROM subscriptions s2
+             WHERE s2.user_id = u.telegram_id AND s2.status = 'ACTIVE'
+             ORDER BY s2.expires_at DESC
+             LIMIT 1
+           )
            LEFT JOIN plans p ON s.plan_id = p.id
            ORDER BY u.created_at DESC`
         ),
         env.DB.prepare(`SELECT * FROM plans WHERE is_active = 1 ORDER BY price_toman ASC`)
       ]);
-      return jsonResponse({
-        users: usersRes.results || [],
-        plans: plansRes.results || []
-      });
+      return json({ users: usersRes.results || [], plans: plansRes.results || [] });
     }
 
     if (path === '/api/admin/subscriptions' && request.method === 'POST') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
       const body: any = await request.json();
       const userId = Number(body.telegram_id);
-      if (!userId) return jsonResponse({ error: 'telegram_id is required' }, 400);
+      if (!userId) return json({ error: 'telegram_id is required' }, 400);
       const planId = body.plan_id || 'PRO_MONTH';
       const durationDays = Number(body.duration_days) || 30;
       const now = Math.floor(Date.now() / 1000);
@@ -631,38 +744,47 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
            VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?)`
         ).bind(`sub_${userId}_${now}`, userId, planId, now, now + durationDays * 86400, body.max_total_searches || null)
       ]);
-
-      return jsonResponse({ ok: true, user_id: userId, plan_id: planId });
+      return json({ ok: true, user_id: userId, plan_id: planId });
     }
 
     const matchUserBan = path.match(/^\/api\/admin\/users\/([^\/]+)\/toggle-ban$/);
     if (matchUserBan && request.method === 'POST') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
       const userId = Number(matchUserBan[1]);
       await env.DB.prepare(`UPDATE users SET is_banned = (CASE WHEN is_banned = 1 THEN 0 ELSE 1 END) WHERE telegram_id = ?`).bind(userId).run();
       const updated: any = await env.DB.prepare(`SELECT is_banned FROM users WHERE telegram_id = ?`).bind(userId).first();
-      return jsonResponse({ ok: true, user_id: userId, is_banned: updated?.is_banned });
+      return json({ ok: true, user_id: userId, is_banned: updated?.is_banned });
     }
 
     // 5. POST /api/admin/test-score (Live Divar / Sheypoor Simulator)
     if (path === '/api/admin/test-score' && request.method === 'POST') {
       const body: any = await request.json();
       const postToken: string = (body.token || '').trim();
-      if (!postToken) return jsonResponse({ error: 'Token is required' }, 400);
+      if (!postToken) return json({ error: 'Token is required' }, 400);
 
       const ruleRow: any = body.rule_id
         ? await env.DB.prepare(
             `SELECT r.*, c.chat_id as ch_chat_id, c.title as ch_title, c.contact_mobile, c.contact_phone, c.office_address, c.brand_hashtags_json
-             FROM filter_rules r LEFT JOIN channels c ON r.channel_id = c.id WHERE r.id = ?`
+             FROM filter_rules r
+             LEFT JOIN channels c ON r.channel_id = c.id
+             WHERE r.id = ?`
           ).bind(body.rule_id).first()
         : null;
 
+      if (body.rule_id && !ruleRow) {
+        return json({ error: 'قانون فیلتر یافت نشد' }, 404);
+      }
+      if (ruleRow && !auth.isSuperAdmin && Number(ruleRow.owner_user_id) !== auth.userId) {
+        return json({ error: 'دسترسی غیرمجاز به فیلتر کاربر دیگر' }, 403);
+      }
+
       const baseRule: FilterRule = ruleRow || {
-        id: 'sim_rule',
-        channel_id: 'sim_ch',
-        owner_user_id: 1,
-        name: 'شبیه‌ساز',
+        id: 'test_rule',
+        channel_id: 'test_ch',
+        owner_user_id: auth.userId,
+        name: 'شبیه‌ساز تست',
         is_active: 1,
-        city_ids_json: body.city_ids ? JSON.stringify(body.city_ids) : '["823"]',
+        city_ids_json: '["823"]',
         districts_json: '[]',
         deal_type: body.deal_type || 'BUY',
         property_type: body.property_type || 'APARTMENT',
@@ -688,7 +810,6 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
         show_btn_contact: body.show_btn_contact !== undefined ? Number(body.show_btn_contact) : 1
       };
 
-      // Allow simulator UI button toggles / overrides even when testing against a saved rule_id
       const mockRule: FilterRule = ruleRow
         ? {
             ...baseRule,
@@ -712,7 +833,7 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       }
 
       if (!ad) {
-        return jsonResponse({
+        return json({
           error: isSheypoor
             ? 'آگهی در شیپور یافت نشد یا دسترسی مسدود است'
             : 'آگهی در دیوار یافت نشد یا دسترسی مسدود است'
@@ -724,7 +845,7 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       const matchResult = evaluateAdMatch(ad, mockRule);
       const cardPreview = buildTelegramCardPayload(ad, matchResult, mockRule, previewChannel, false, branding);
 
-      return jsonResponse({
+      return json({
         ad,
         matchResult,
         cardPreview,
@@ -732,8 +853,9 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       });
     }
 
-    // 6. Verify Telegram Channel & Bot Admin Permissions
+    // 6. Verify Telegram Channel & Bot Admin Permissions (SuperAdmin only)
     if (path === '/api/admin/verify-channel' && request.method === 'GET') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
       const chatId = (url.searchParams.get('chat_id') || '@aliabadmelk').trim();
       const tgRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(chatId)}`);
       const tgJson: any = await tgRes.json();
@@ -750,15 +872,12 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
         }
       }
 
-      return jsonResponse({
-        chat_id: chatId,
-        chat: tgJson,
-        bot_member: botMemberJson
-      });
+      return json({ chat_id: chatId, chat: tgJson, bot_member: botMemberJson });
     }
 
-    // 7. Send Test Message to Telegram Channel
+    // 7. Send Test Message to Telegram Channel (SuperAdmin only)
     if (path === '/api/admin/test-channel-message' && request.method === 'POST') {
+      if (!auth.isSuperAdmin) return json({ error: 'دسترسی غیرمجاز' }, 403);
       const body: any = await request.json();
       const chatId = (body.chat_id || '@aliabadmelk').trim();
       const msg = body.text || `🤖 <b>تست ارتباط سامانه هوشمند املاک هیدرا</b>\n\n✅ اتصال کانال ${chatId} با موفقیت تأیید شد.\n⏱ زمان: ${new Date().toLocaleTimeString('fa-IR')}`;
@@ -766,18 +885,14 @@ export async function handleAdminApi(request: Request, env: Env): Promise<Respon
       const tgRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: msg,
-          parse_mode: 'HTML'
-        })
+        body: JSON.stringify({ chat_id: chatId, text: msg, parse_mode: 'HTML' })
       });
       const tgJson: any = await tgRes.json();
-      return jsonResponse({ ok: tgRes.ok && tgJson.ok, result: tgJson });
+      return json({ ok: tgRes.ok && tgJson.ok, result: tgJson });
     }
 
-    return jsonResponse({ error: 'Route not found' }, 404);
+    return json({ error: 'Route not found' }, 404);
   } catch (err: any) {
-    return jsonResponse({ error: err?.message || String(err) }, 500);
+    return json({ error: err?.message || String(err) }, 500);
   }
 }

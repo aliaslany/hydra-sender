@@ -1,9 +1,11 @@
 import { Env } from './types';
 import { handleTelegramWebhook } from './telegram/webhook';
 import { handleAdminApi } from './api/admin';
+import { handlePublicApi } from './api/public';
+import { timingSafeEqualStr } from './api/auth';
 import { runScheduledTick } from './cron/scheduler';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const INIT_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -136,6 +138,9 @@ const INIT_STATEMENTS = [
     telegram_message_id INTEGER,
     card_payload_json TEXT,
     fingerprint TEXT,
+    effective_price INTEGER,
+    property_key TEXT,
+    price_drop_pct INTEGER,
     last_error_msg TEXT,
     discovered_at INTEGER NOT NULL DEFAULT (unixepoch()),
     sent_at INTEGER,
@@ -149,6 +154,17 @@ const INIT_STATEMENTS = [
     rule_id TEXT,
     message TEXT NOT NULL,
     meta_json TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  `CREATE TABLE IF NOT EXISTS onboarding_leads (
+    id TEXT PRIMARY KEY,
+    telegram_id INTEGER,
+    channel_chat_id TEXT,
+    city_id TEXT,
+    plan_id TEXT,
+    contact_phone TEXT,
+    source TEXT NOT NULL DEFAULT 'web',
+    status TEXT NOT NULL DEFAULT 'NEW',
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`
 ];
@@ -201,7 +217,11 @@ async function ensureSchema(db: D1Database): Promise<void> {
     'ALTER TABLE sync_state ADD COLUMN is_auto_paused INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE sent_ads ADD COLUMN fingerprint TEXT',
     'ALTER TABLE sent_ads ADD COLUMN last_error_msg TEXT',
-    'CREATE INDEX IF NOT EXISTS idx_sent_ads_fingerprint ON sent_ads(channel_id, fingerprint, discovered_at)'
+    'CREATE INDEX IF NOT EXISTS idx_sent_ads_fingerprint ON sent_ads(channel_id, fingerprint, discovered_at)',
+    'ALTER TABLE sent_ads ADD COLUMN effective_price INTEGER',
+    'ALTER TABLE sent_ads ADD COLUMN property_key TEXT',
+    'ALTER TABLE sent_ads ADD COLUMN price_drop_pct INTEGER',
+    'CREATE INDEX IF NOT EXISTS idx_sent_ads_propkey ON sent_ads(channel_id, property_key, discovered_at)'
   ];
   for (const mig of migrations) {
     try {
@@ -259,15 +279,21 @@ export default {
       return handleTelegramWebhook(request, env);
     }
 
-    // 3. REST API for Admin Panel (/api/admin/*)
+    // 3. Public Aggregate Telemetry & Website Onboarding API (/api/public/*)
+    if (url.pathname.startsWith('/api/public/')) {
+      return handlePublicApi(request, env, ctx);
+    }
+
+    // 4. REST API for Admin Panel (/api/admin/*)
     if (url.pathname.startsWith('/api/admin/')) {
       return handleAdminApi(request, env);
     }
 
-    // 4. Manual Cron Trigger Endpoint for Admin Testing
+    // 5. Manual Cron Trigger Endpoint for Admin Testing
     if (url.pathname === '/api/internal/cron-tick' && request.method === 'POST') {
       const auth = request.headers.get('Authorization') || '';
-      if (!env.ADMIN_MASTER_TOKEN || auth !== `Bearer ${env.ADMIN_MASTER_TOKEN}`) {
+      const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+      if (!env.ADMIN_MASTER_TOKEN || !timingSafeEqualStr(bearer, env.ADMIN_MASTER_TOKEN)) {
         return new Response('Unauthorized', { status: 401 });
       }
       ctx.waitUntil(runScheduledTick(env));

@@ -8,6 +8,7 @@ import {
   parseExtendedAttributesNLP,
   parseNormalizedDistricts
 } from '../engine/scorer';
+import { fetchWithTransientRetry } from '../utils/network';
 
 export const SHEYPOOR_HEADERS: Record<string, string> = {
   'Accept': 'application/vnd.api+json',
@@ -117,10 +118,51 @@ function parseSheypoorRelativeTime(text?: string): number | null {
   return null;
 }
 
+/**
+ * Pre-filters Sheypoor summary search blocks before spending detail API subrequests.
+ * Only skips listings with clear agency, deal-type, category, or extreme price mismatches.
+ */
+export function shouldSkipSheypoorSummaryBlock(attr: any, rule: FilterRule): boolean {
+  if (!attr) return false;
+  if (rule.exclude_agency !== 0 && attr.isShopProfile === true) {
+    return true;
+  }
+
+  const titleNorm = normalizePersianText(String(attr.title || ''));
+  if (titleNorm) {
+    if (rule.exclude_agency !== 0 && /(?:املاک|مشاور\s*املاک|دپارتمان|کارگزاری)/.test(titleNorm)) {
+      return true;
+    }
+
+    const hasRentHint = /(?:^|\s)(?:رهن\s*و?\s*اجاره|رهن\s+کامل|اجاره\s+(?:آپارتمان|خانه|ویلا|مغازه|مسکونی|دفتر))/.test(titleNorm);
+    const hasBuyHint = /(?:^|\s)(?:فروش|پیش\s*فروش|خرید)(?:\s|$)/.test(titleNorm);
+    if (rule.deal_type === 'BUY' && hasRentHint && !hasBuyHint) return true;
+    if (rule.deal_type === 'RENT' && hasBuyHint && !hasRentHint) return true;
+
+    if (rule.property_type && rule.property_type !== 'COMMERCIAL') {
+      if (/(?:^|\s)(?:فروش|رهن|اجاره)\s+(?:مغازه|تجاری|سوله|غرفه|مطب|دفتر\s*کار)/.test(titleNorm)) {
+        return true;
+      }
+    }
+  }
+
+  if (rule.max_budget > 0 && attr.price !== undefined && attr.price !== null) {
+    const rawPrice = Array.isArray(attr.price) ? attr.price[0]?.amount ?? attr.price[0]?.value : (attr.price?.amount ?? attr.price);
+    const numPrice = typeof rawPrice === 'number' ? rawPrice : extractIntFromPersian(String(rawPrice || '0'));
+    const tol = Math.min(Math.max(rule.tolerance_pct || 0.15, 0), 0.25);
+    if (numPrice > rule.max_budget * (1 + tol) * 1.1) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export async function searchSheypoorPostList(
   rule: FilterRule,
   env: Env,
-  pagination?: { page?: number; citySlug?: string }
+  pagination?: { page?: number; citySlug?: string },
+  onRetry?: () => void
 ): Promise<{ tokens: string[]; nextCursorDate: string | null; searchUid: string | null }> {
   const baseUrl = env.SHEYPOOR_PROXY_URL || 'https://www.sheypoor.com';
   const citySlug = pagination?.citySlug || resolveSheypoorCitySlugs(rule)[0];
@@ -153,10 +195,14 @@ export async function searchSheypoorPostList(
 
   const endpoint = `${baseUrl}/api/v10.0.0/search/${citySlug}/real-estate?${params.toString()}`;
 
-  const res = await fetch(endpoint, {
-    method: 'GET',
-    headers: SHEYPOOR_HEADERS
-  });
+  const res = await fetchWithTransientRetry(
+    endpoint,
+    {
+      method: 'GET',
+      headers: SHEYPOOR_HEADERS
+    },
+    { onRetry }
+  );
 
   if (!res.ok) {
     throw new Error(`Sheypoor search failed with HTTP ${res.status}`);
@@ -171,6 +217,9 @@ export async function searchSheypoorPostList(
     if (block?.type !== 'normal') continue;
     const id = block?.id;
     if (id && block?.attributes) {
+      if (shouldSkipSheypoorSummaryBlock(block.attributes, rule)) {
+        continue;
+      }
       if (districtFilter.named.length > 0 && block.attributes.location) {
         const blockLocNorm = normalizeCityKey(String(block.attributes.location));
         if (blockLocNorm && !districtFilter.named.some((d) => blockLocNorm.includes(d))) {
@@ -194,7 +243,8 @@ export async function searchSheypoorPostList(
 export async function fetchSheypoorPostDetail(
   tokenOrId: string,
   dealType: 'BUY' | 'RENT',
-  env: Env
+  env: Env,
+  onRetry?: () => void
 ): Promise<ParsedDivarAd | null> {
   const cleanId = String(tokenOrId).replace(/^sp_/, '').trim();
   if (!cleanId || !/^\d+$/.test(cleanId)) {
@@ -204,10 +254,14 @@ export async function fetchSheypoorPostDetail(
   const baseUrl = env.SHEYPOOR_PROXY_URL || 'https://www.sheypoor.com';
   const url = `${baseUrl}/api/v10.0.0/listings/${cleanId}`;
 
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: SHEYPOOR_HEADERS
-  });
+  const res = await fetchWithTransientRetry(
+    url,
+    {
+      method: 'GET',
+      headers: SHEYPOOR_HEADERS
+    },
+    { onRetry }
+  );
 
   if (!res.ok) return null;
   const raw: any = await res.json();

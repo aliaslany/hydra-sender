@@ -141,6 +141,9 @@ CREATE TABLE IF NOT EXISTS sent_ads (
     telegram_message_id INTEGER,
     card_payload_json TEXT,
     fingerprint TEXT,
+    effective_price INTEGER,
+    property_key TEXT,
+    price_drop_pct INTEGER,
     last_error_msg TEXT,
     discovered_at INTEGER NOT NULL DEFAULT (unixepoch()),
     sent_at INTEGER,
@@ -156,5 +159,18 @@ CREATE TABLE IF NOT EXISTS system_logs (
     rule_id TEXT,
     message TEXT NOT NULL,
     meta_json TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- 9. Website & Deep-Link Onboarding Leads
+CREATE TABLE IF NOT EXISTS onboarding_leads (
+    id TEXT PRIMARY KEY,
+    telegram_id INTEGER,
+    channel_chat_id TEXT,
+    city_id TEXT,
+    plan_id TEXT,
+    contact_phone TEXT,
+    source TEXT NOT NULL DEFAULT 'web',
+    status TEXT NOT NULL DEFAULT 'NEW',
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

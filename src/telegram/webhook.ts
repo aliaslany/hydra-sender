@@ -1,5 +1,6 @@
 import { Env } from '../types';
-import { resolveChannelBranding } from './cardBuilder';
+import { escapeHtml, resolveChannelBranding } from './cardBuilder';
+import { getSuperAdminIds, notifySuperAdmins } from '../utils/network';
 
 async function tgApi(env: Env, method: string, body: Record<string, any>): Promise<any> {
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -43,11 +44,7 @@ function buildWizardStage2Keyboard(draft: any) {
 }
 
 function isSuperAdmin(telegramId: number, env: Env): boolean {
-  const ids = (env.SUPERADMIN_TELEGRAM_IDS || '')
-    .split(',')
-    .map((s) => parseInt(s.trim(), 10))
-    .filter((n) => !isNaN(n));
-  return ids.includes(telegramId);
+  return getSuperAdminIds(env).includes(telegramId);
 }
 
 export async function handleTelegramWebhook(request: Request, env: Env): Promise<Response> {
@@ -377,7 +374,8 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
      ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username, updated_at=unixepoch()`
   ).bind(fromId, msg.from.username || null, msg.from.first_name || 'User', superAdmin ? 'SUPERADMIN' : 'USER').run();
 
-  if (text === '/start' || text === '/admin') {
+  if (text === '/start' || text.startsWith('/start ') || text === '/admin') {
+    const startPayload = text.startsWith('/start') ? text.slice(6).trim() : '';
     const existingSub = await env.DB.prepare(`SELECT * FROM subscriptions WHERE user_id = ? AND status = 'ACTIVE'`).bind(fromId).first();
     if (!existingSub) {
       const now = Math.floor(Date.now() / 1000);
@@ -388,6 +386,40 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
       ).bind(`sub_${fromId}_${now}`, fromId, planId, now, now + days * 86400).run();
     }
 
+    let onboardingNote = '';
+    if (startPayload.startsWith('web_')) {
+      const m = startPayload.match(/^web_(FREE_TRIAL|BASIC_MONTH|PRO_MONTH|AGENCY_VIP|[A-Z0-9-]+)_(\d+)_?(.*)$/);
+      const reqPlan = m?.[1] || 'FREE_TRIAL';
+      const reqCity = m?.[2] || '823';
+      const reqChannel = m?.[3] || '';
+      const leadId = `lead_${fromId}_${Date.now()}`;
+
+      await env.DB.prepare(
+        `INSERT INTO onboarding_leads (id, telegram_id, channel_chat_id, city_id, plan_id, source, status)
+         VALUES (?, ?, ?, ?, ?, 'telegram_deeplink', 'NEW')`
+      ).bind(leadId, fromId, reqChannel || null, reqCity, reqPlan).run();
+
+      onboardingNote =
+        `\n\n✨ <b>درخواست ثبت‌شده از وب‌سایت:</b>\n` +
+        `• پلن انتخابی: <code>${escapeHtml(reqPlan)}</code>\n` +
+        `• کد شهر: <code>${escapeHtml(reqCity)}</code>\n` +
+        (reqChannel ? `• کانال پیشنهادی: <code>${escapeHtml(reqChannel)}</code>\n` : '') +
+        `✅ اشتراک آزمایشی شما هم‌اکنون فعال است؛ درخواست ارتقای پلن برای مدیر سیستم ارسال شد.`;
+
+      await notifySuperAdmins(
+        env,
+        `🆕 <b>کاربر جدید از لینک وب‌سایت وارد ربات شد</b>\n` +
+          `• کاربر: <code>${fromId}</code> ${msg.from.username ? '@' + escapeHtml(msg.from.username) : ''}\n` +
+          `• پلن: <code>${escapeHtml(reqPlan)}</code> | شهر: <code>${escapeHtml(reqCity)}</code>` +
+          (reqChannel ? ` | کانال: <code>${escapeHtml(reqChannel)}</code>` : '')
+      );
+    }
+
+    const isPrivate = msg.chat?.type === 'private';
+    const dashboardBtn = isPrivate
+      ? { text: '📱 باز کردن مینی‌اپ مدیریت (Mini App)', web_app: { url: 'https://hydra-bot.a77aslani.workers.dev/admin/' } }
+      : { text: '🖥 باز کردن پنل مدیریت وب (Admin Dashboard)', url: 'https://hydra-bot.a77aslani.workers.dev/admin/' };
+
     await tgApi(env, 'sendMessage', {
       chat_id: chatId,
       text: `🏠 <b>به ربات هوشمند پایش املاک هیدرا (دیوار و شیپور) خوش آمدید!</b>\n\n` +
@@ -395,12 +427,13 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
         `• پایش هم‌زمان دیوار و شیپور با فیلتر دو مرحله‌ای (بودجه، متراژ، اسکلت، جهت، کابینت، سرمایش/گرمایش)\n` +
         `• اعمال تلورانس تا ۲۵٪ و محاسبه درصد تطابق (Match Score %)\n` +
         `• فیلتر ضداملاک، محدوده نقشه و ارسال آگهی‌های موجود (Backfill) + استریم لحظه‌ای (Live)\n\n` +
-        `📌 <b>برای اتصال کانال:</b>\nربات را در کانال خود ادمین کنید یا دستور زیر را بفرستید:\n<code>/addchannel @somechannel</code>\n\n` +
+        `📌 <b>برای اتصال کانال:</b>\nربات را در کانال خود ادمین کنید یا دستور زیر را بفرستید:\n<code>/addchannel @somechannel</code>` +
+        `${onboardingNote}\n\n` +
         `🌐 وب‌سایت: https://hydra.startstar.ir\n💼 لینکدین توسعه‌دهنده: https://www.linkedin.com/in/aliaslanik`,
       parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [
-          [{ text: '🖥 باز کردن پنل مدیریت وب (Admin Dashboard)', url: 'https://hydra-bot.a77aslani.workers.dev/admin/' }],
+          [dashboardBtn],
           [
             { text: '🌐 وب‌سایت و معرفی', url: 'https://hydra.startstar.ir/' },
             { text: '💼 لینکدین سازنده', url: 'https://www.linkedin.com/in/aliaslanik' }

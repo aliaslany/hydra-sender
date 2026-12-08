@@ -1,4 +1,4 @@
-import { ChannelBranding, FilterRule, MatchResult, ParsedDivarAd } from '../types';
+import { ChannelBranding, FilterRule, MatchResult, ParsedDivarAd, PriceDropInfo } from '../types';
 
 export const DEFAULT_ALIABAD_BRANDING: ChannelBranding = {
   chat_id: '@aliabadmelk',
@@ -135,6 +135,14 @@ export function formatHvacFa(cooling?: string[], heating?: string[]): string | n
   return null;
 }
 
+function buildPriceDropHeader(priceDrop?: PriceDropInfo | null): string[] {
+  if (!priceDrop || priceDrop.dropPct < 5) return [];
+  return [
+    `📉 <b>کاهش قیمت استثنایی! (${priceDrop.dropPct}٪ ارزان‌تر از آگهی قبلی)</b>`,
+    `<i>قیمت قبلی: ${formatToman(priceDrop.previousPrice)} ← قیمت جدید: ${formatToman(priceDrop.currentPrice)}</i>`
+  ];
+}
+
 export function buildTelegramCardPayload(
   ad: ParsedDivarAd,
   evalResult: MatchResult,
@@ -265,6 +273,7 @@ export function buildTelegramCardPayload(
     tags.push(ad.source === 'sheypoor' || ad.token.startsWith('sp_') ? '#شیپور' : '#دیوار');
 
     captionLines = [
+      ...buildPriceDropHeader(ad.priceDrop),
       `🏠 <b>[نوع ملک: ${escapeHtml(propType)}]</b>`,
       `━━━━━━━━━━━━━━━━━━`,
       `📋 <b>مشخصات اصلی:</b>`,
@@ -432,6 +441,7 @@ export function buildTelegramCardPayload(
     tags.push(ad.source === 'sheypoor' || ad.token.startsWith('sp_') ? '#شیپور' : '#دیوار');
 
     captionLines = [
+      ...buildPriceDropHeader(ad.priceDrop),
       `🏠 <b>[نوع ملک: ${escapeHtml(propType)}]</b>`,
       `━━━━━━━━━━━━━━━━━━`,
       `📋 <b>مشخصات اصلی:</b>`,

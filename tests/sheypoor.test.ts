@@ -156,4 +156,32 @@ describe('Sheypoor Scraper', () => {
     expect(ad!.unitsPerFloor).toBe('۲ واحدی');
     expect(ad!.postTimestamp).toBe(Math.floor(Date.parse('2026-11-24T20:52:39.5360+03:30') / 1000));
   });
+
+  it('pre-filters obvious rent/commercial/agency blocks and retries once on transient HTTP 502', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 502 })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: [
+            { type: 'normal', id: '701', attributes: { title: 'رهن و اجاره آپارتمان ۱۱۰ متری' } },
+            { type: 'normal', id: '702', attributes: { title: 'فروش مغازه تجاری بر اصلی' } },
+            { type: 'normal', id: '703', attributes: { title: 'آپارتمان ۱۱۰ متری', isShopProfile: true } },
+            { type: 'normal', id: '704', attributes: { title: 'واحد شخصی خوش نقشه', price: 4_800_000_000 } }
+          ],
+          meta: { normal_count: 4 }
+        })
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let retries = 0;
+    const res = await searchSheypoorPostList(
+      { ...mockRule, exclude_agency: 1, property_type: 'ALL_RESIDENTIAL' },
+      mockEnv,
+      { page: 1 },
+      () => { retries++; }
+    );
+    expect(retries).toBe(1);
+    expect(res.tokens).toEqual(['sp_704']);
+  });
 });
